@@ -1,0 +1,214 @@
+package in.pawsaathi.pune.service;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import in.pawsaathi.pune.entity.AppUser;
+import in.pawsaathi.pune.entity.AuditLog;
+import in.pawsaathi.pune.entity.Booking;
+import in.pawsaathi.pune.entity.BookingStatus;
+import in.pawsaathi.pune.entity.Notification;
+import in.pawsaathi.pune.entity.Payment;
+import in.pawsaathi.pune.entity.PaymentStatus;
+import in.pawsaathi.pune.exception.ConflictException;
+import in.pawsaathi.pune.model.VerifyPaymentRequest;
+import in.pawsaathi.pune.repository.AuditLogRepository;
+import in.pawsaathi.pune.repository.BookingRepository;
+import in.pawsaathi.pune.repository.BookingStatusHistoryRepository;
+import in.pawsaathi.pune.repository.NotificationRepository;
+import in.pawsaathi.pune.repository.PaymentRepository;
+import in.pawsaathi.pune.repository.PaymentWebhookEventRepository;
+import in.pawsaathi.pune.repository.UserRepository;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+import org.junit.jupiter.api.Test;
+
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.util.HexFormat;
+import java.util.Optional;
+
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+
+/**
+ * Covers the late-capture safety fix: once a booking's payment deadline has passed, a payment
+ * confirmation must never confirm the booking (that is the root cause of the double-booking
+ * defect this PR closes), regardless of whether it arrives via the checkout callback or the
+ * webhook.
+ */
+class PaymentServiceImplTest {
+    private static final String KEY_ID = "rzp_test_key";
+    private static final String KEY_SECRET = "test-key-secret";
+    private static final String WEBHOOK_SECRET = "test-webhook-secret";
+
+    @Test
+    void createOrderRejectsAndExpiresABookingPastItsPaymentDeadline() {
+        BookingRepository bookings = mock(BookingRepository.class);
+        BookingService bookingService = mock(BookingService.class);
+        Booking booking = mock(Booking.class);
+        AppUser customer = mock(AppUser.class);
+        when(customer.getId()).thenReturn(5L);
+        when(booking.getCustomer()).thenReturn(customer);
+        when(booking.getId()).thenReturn(21L);
+        when(booking.getStatus()).thenReturn(BookingStatus.PENDING_PAYMENT);
+        when(booking.isPastPaymentDeadline(any())).thenReturn(true);
+        when(bookings.findLockedById(21L)).thenReturn(Optional.of(booking));
+        PaymentServiceImpl service = service(bookings, mock(PaymentRepository.class), bookingService);
+
+        assertThrows(ConflictException.class, () -> service.createOrder(5L, 21L));
+
+        verify(bookingService).expireIfOverdue(21L);
+    }
+
+    @Test
+    void verifyRecordsCapturedAfterExpiryInsteadOfConfirmingPastDeadline() {
+        BookingRepository bookings = mock(BookingRepository.class);
+        PaymentRepository payments = mock(PaymentRepository.class);
+        BookingService bookingService = mock(BookingService.class);
+        AuditLogRepository auditLogs = mock(AuditLogRepository.class);
+        NotificationRepository notifications = mock(NotificationRepository.class);
+        Booking booking = mock(Booking.class);
+        AppUser customer = mock(AppUser.class);
+        when(customer.getId()).thenReturn(5L);
+        when(booking.getCustomer()).thenReturn(customer);
+        when(booking.getCaretaker()).thenReturn(mock(AppUser.class));
+        when(booking.getId()).thenReturn(21L);
+        when(booking.getStatus()).thenReturn(BookingStatus.PENDING_PAYMENT);
+        when(booking.isPastPaymentDeadline(any())).thenReturn(true);
+        when(bookings.findLockedById(21L)).thenReturn(Optional.of(booking));
+        Payment payment = mock(Payment.class);
+        when(payment.getStatus()).thenReturn(PaymentStatus.PENDING);
+        when(payment.getProviderOrderId()).thenReturn("order_abc");
+        when(payments.findLockedByBookingId(21L)).thenReturn(Optional.of(payment));
+        PaymentServiceImpl service =
+                service(bookings, payments, bookingService, auditLogs, notifications);
+        String signature = hmac(KEY_SECRET, "order_abc|pay_xyz");
+
+        long bookingId =
+                service.verify(
+                        5L, new VerifyPaymentRequest(21L, "order_abc", "pay_xyz", signature));
+
+        assertEquals(21L, bookingId);
+        verify(payment).markCapturedAfterExpiry("pay_xyz");
+        verify(payments).save(payment);
+        verify(bookingService).expireIfOverdue(21L);
+        verify(booking, never()).transitionTo(BookingStatus.CONFIRMED);
+        verify(auditLogs).save(any(AuditLog.class));
+        verify(notifications).save(any(Notification.class));
+    }
+
+    @Test
+    void receiveWebhookRecordsCapturedAfterExpiryInsteadOfConfirmingPastDeadline() {
+        BookingRepository bookings = mock(BookingRepository.class);
+        PaymentRepository payments = mock(PaymentRepository.class);
+        PaymentWebhookEventRepository webhookEvents = mock(PaymentWebhookEventRepository.class);
+        BookingService bookingService = mock(BookingService.class);
+        Booking booking = mock(Booking.class);
+        when(booking.getCustomer()).thenReturn(mock(AppUser.class));
+        when(booking.getCaretaker()).thenReturn(mock(AppUser.class));
+        when(booking.getId()).thenReturn(21L);
+        when(booking.getStatus()).thenReturn(BookingStatus.PENDING_PAYMENT);
+        when(booking.isPastPaymentDeadline(any())).thenReturn(true);
+        when(bookings.findLockedById(21L)).thenReturn(Optional.of(booking));
+        Payment payment = mock(Payment.class);
+        when(payment.getStatus()).thenReturn(PaymentStatus.PENDING);
+        when(payment.getAmount()).thenReturn(BigDecimal.valueOf(499));
+        when(payment.getBooking()).thenReturn(booking);
+        when(payments.findByProviderOrderId("order_abc")).thenReturn(Optional.of(payment));
+        when(payments.findLockedByBookingId(21L)).thenReturn(Optional.of(payment));
+        PaymentServiceImpl service =
+                service(bookings, payments, webhookEvents, bookingService);
+        String body =
+                "{\"event\":\"payment.captured\",\"payload\":{\"payment\":{\"entity\":{"
+                        + "\"order_id\":\"order_abc\",\"id\":\"pay_xyz\",\"amount\":49900}}}}";
+        when(webhookEvents.insertIfNew(any(), any())).thenReturn(1);
+        String signature = hmac(WEBHOOK_SECRET, body);
+
+        boolean acknowledged = service.receiveWebhook("evt_1", signature, body);
+
+        assertEquals(true, acknowledged);
+        verify(payment).markCapturedAfterExpiry("pay_xyz");
+        verify(payments).save(payment);
+        verify(bookingService).expireIfOverdue(21L);
+        verify(booking, never()).transitionTo(BookingStatus.CONFIRMED);
+    }
+
+    private PaymentServiceImpl service(
+            BookingRepository bookings, PaymentRepository payments, BookingService bookingService) {
+        return service(
+                bookings,
+                payments,
+                mock(PaymentWebhookEventRepository.class),
+                bookingService,
+                mock(AuditLogRepository.class),
+                mock(NotificationRepository.class));
+    }
+
+    private PaymentServiceImpl service(
+            BookingRepository bookings,
+            PaymentRepository payments,
+            BookingService bookingService,
+            AuditLogRepository auditLogs,
+            NotificationRepository notifications) {
+        return service(
+                bookings,
+                payments,
+                mock(PaymentWebhookEventRepository.class),
+                bookingService,
+                auditLogs,
+                notifications);
+    }
+
+    private PaymentServiceImpl service(
+            BookingRepository bookings,
+            PaymentRepository payments,
+            PaymentWebhookEventRepository webhookEvents,
+            BookingService bookingService) {
+        return service(
+                bookings,
+                payments,
+                webhookEvents,
+                bookingService,
+                mock(AuditLogRepository.class),
+                mock(NotificationRepository.class));
+    }
+
+    private PaymentServiceImpl service(
+            BookingRepository bookings,
+            PaymentRepository payments,
+            PaymentWebhookEventRepository webhookEvents,
+            BookingService bookingService,
+            AuditLogRepository auditLogs,
+            NotificationRepository notifications) {
+        return new PaymentServiceImpl(
+                bookings,
+                mock(BookingStatusHistoryRepository.class),
+                payments,
+                webhookEvents,
+                mock(UserRepository.class),
+                notifications,
+                auditLogs,
+                bookingService,
+                new ObjectMapper(),
+                KEY_ID,
+                KEY_SECRET,
+                WEBHOOK_SECRET);
+    }
+
+    private static String hmac(String secret, String value) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            return HexFormat.of().formatHex(mac.doFinal(value.getBytes(StandardCharsets.UTF_8)));
+        } catch (Exception exception) {
+            throw new IllegalStateException(exception);
+        }
+    }
+}

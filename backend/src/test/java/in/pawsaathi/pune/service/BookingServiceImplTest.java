@@ -9,17 +9,21 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import in.pawsaathi.pune.entity.AppUser;
+import in.pawsaathi.pune.entity.AuditLog;
 import in.pawsaathi.pune.entity.Booking;
 import in.pawsaathi.pune.entity.BookingStatus;
 import in.pawsaathi.pune.entity.BookingStatusHistory;
+import in.pawsaathi.pune.entity.Notification;
 import in.pawsaathi.pune.entity.Payment;
 import in.pawsaathi.pune.entity.PaymentStatus;
 import in.pawsaathi.pune.entity.Review;
 import in.pawsaathi.pune.exception.BadRequestException;
+import in.pawsaathi.pune.exception.ConflictException;
 import in.pawsaathi.pune.mapper.ResponseMapper;
 import in.pawsaathi.pune.model.BookingResponse;
 import in.pawsaathi.pune.repository.AuditLogRepository;
@@ -37,6 +41,7 @@ import in.pawsaathi.pune.repository.UserRepository;
 
 import org.junit.jupiter.api.Test;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
@@ -174,6 +179,135 @@ class BookingServiceImplTest {
         verify(responseMapper).toResponse(completed, PaymentStatus.PENDING, review);
     }
 
+    @Test
+    void anOverdueBookingIsFinalizedToExpiredAndTheActorsRequestedChangeIsRejected() {
+        BookingRepository bookings = mock(BookingRepository.class);
+        UserRepository users = mock(UserRepository.class);
+        BookingTransitionPolicy transitionPolicy = mock(BookingTransitionPolicy.class);
+        PaymentRepository payments = mock(PaymentRepository.class);
+        BookingStatusHistoryRepository history = mock(BookingStatusHistoryRepository.class);
+        AuditLogRepository auditLogs = mock(AuditLogRepository.class);
+        NotificationRepository notifications = mock(NotificationRepository.class);
+        BookingServiceImpl service =
+                service(
+                        bookings,
+                        payments,
+                        mock(ResponseMapper.class),
+                        users,
+                        transitionPolicy,
+                        history,
+                        mock(ReviewRepository.class),
+                        notifications,
+                        auditLogs);
+        AppUser actor = mock(AppUser.class);
+        AppUser customer = mock(AppUser.class);
+        AppUser caretaker = mock(AppUser.class);
+        Booking booking = mock(Booking.class);
+        when(users.findById(10L)).thenReturn(Optional.of(actor));
+        when(bookings.findLockedById(21L)).thenReturn(Optional.of(booking));
+        when(booking.isExpired(any(Instant.class))).thenReturn(true);
+        when(booking.getStatus()).thenReturn(BookingStatus.REQUESTED);
+        when(booking.getCustomer()).thenReturn(customer);
+        when(booking.getCaretaker()).thenReturn(caretaker);
+        when(booking.getId()).thenReturn(21L);
+
+        assertThrows(
+                ConflictException.class,
+                () -> service.changeStatus(10L, "CARETAKER", 21L, BookingStatus.PENDING_PAYMENT, null));
+
+        verify(booking).expire();
+        verify(history).save(any(BookingStatusHistory.class));
+        verify(notifications, times(2)).save(any(Notification.class));
+        verify(auditLogs).save(any(AuditLog.class));
+        verify(transitionPolicy, never())
+                .allows(
+                        org.mockito.ArgumentMatchers.anyLong(),
+                        org.mockito.ArgumentMatchers.anyLong(),
+                        org.mockito.ArgumentMatchers.anyLong(),
+                        anyString(),
+                        any(),
+                        any());
+    }
+
+    @Test
+    void caretakerAcceptanceStartsThePaymentDeadlineInsteadOfAPlainTransition() {
+        BookingRepository bookings = mock(BookingRepository.class);
+        UserRepository users = mock(UserRepository.class);
+        BookingTransitionPolicy transitionPolicy = mock(BookingTransitionPolicy.class);
+        PaymentRepository payments = mock(PaymentRepository.class);
+        BookingStatusHistoryRepository history = mock(BookingStatusHistoryRepository.class);
+        ResponseMapper responseMapper = mock(ResponseMapper.class);
+        BookingServiceImpl service =
+                service(
+                        bookings,
+                        payments,
+                        responseMapper,
+                        users,
+                        transitionPolicy,
+                        history,
+                        mock(ReviewRepository.class));
+        AppUser actor = mock(AppUser.class);
+        AppUser customer = mock(AppUser.class);
+        AppUser caretaker = mock(AppUser.class);
+        Booking booking = mock(Booking.class);
+        when(users.findById(20L)).thenReturn(Optional.of(actor));
+        when(bookings.findLockedById(21L)).thenReturn(Optional.of(booking));
+        when(booking.isExpired(any(Instant.class))).thenReturn(false);
+        when(booking.getStatus()).thenReturn(BookingStatus.REQUESTED);
+        when(booking.getCustomer()).thenReturn(customer);
+        when(booking.getCaretaker()).thenReturn(caretaker);
+        when(actor.getId()).thenReturn(20L);
+        when(customer.getId()).thenReturn(10L);
+        when(caretaker.getId()).thenReturn(20L);
+        when(transitionPolicy.allows(
+                        20L, 10L, 20L, "CARETAKER", BookingStatus.REQUESTED, BookingStatus.PENDING_PAYMENT))
+                .thenReturn(true);
+        when(responseMapper.toResponse(any(), any())).thenReturn(mock(BookingResponse.class));
+
+        service.changeStatus(20L, "CARETAKER", 21L, BookingStatus.PENDING_PAYMENT, null);
+
+        verify(booking).markAccepted(any(Instant.class));
+        verify(booking, never()).transitionTo(any(BookingStatus.class), anyString());
+    }
+
+    @Test
+    void expireIfOverdueFinalizesAnOverdueBookingAndIsANoOpOtherwise() {
+        BookingRepository bookings = mock(BookingRepository.class);
+        PaymentRepository payments = mock(PaymentRepository.class);
+        AuditLogRepository auditLogs = mock(AuditLogRepository.class);
+        NotificationRepository notifications = mock(NotificationRepository.class);
+        BookingStatusHistoryRepository history = mock(BookingStatusHistoryRepository.class);
+        BookingServiceImpl service =
+                service(
+                        bookings,
+                        payments,
+                        mock(ResponseMapper.class),
+                        mock(UserRepository.class),
+                        mock(BookingTransitionPolicy.class),
+                        history,
+                        mock(ReviewRepository.class),
+                        notifications,
+                        auditLogs);
+        Booking overdue = mock(Booking.class);
+        when(overdue.getCustomer()).thenReturn(mock(AppUser.class));
+        when(overdue.getCaretaker()).thenReturn(mock(AppUser.class));
+        when(overdue.getStatus()).thenReturn(BookingStatus.PENDING_PAYMENT);
+        when(overdue.isExpired(any(Instant.class))).thenReturn(true);
+        when(bookings.findLockedById(1L)).thenReturn(Optional.of(overdue));
+        Booking stillOpen = mock(Booking.class);
+        when(stillOpen.isExpired(any(Instant.class))).thenReturn(false);
+        when(bookings.findLockedById(2L)).thenReturn(Optional.of(stillOpen));
+        when(bookings.findLockedById(3L)).thenReturn(Optional.empty());
+
+        assertEquals(1, service.expireIfOverdue(1L));
+        assertEquals(0, service.expireIfOverdue(2L));
+        assertEquals(0, service.expireIfOverdue(3L));
+
+        verify(overdue).expire();
+        verify(stillOpen, never()).expire();
+        verify(auditLogs, times(1)).save(any(AuditLog.class));
+    }
+
     private void cancellationContext(
             BookingRepository bookings,
             UserRepository users,
@@ -239,6 +373,28 @@ class BookingServiceImplTest {
             BookingTransitionPolicy transitionPolicy,
             BookingStatusHistoryRepository history,
             ReviewRepository reviews) {
+        return service(
+                bookings,
+                payments,
+                responseMapper,
+                users,
+                transitionPolicy,
+                history,
+                reviews,
+                mock(NotificationRepository.class),
+                mock(AuditLogRepository.class));
+    }
+
+    private BookingServiceImpl service(
+            BookingRepository bookings,
+            PaymentRepository payments,
+            ResponseMapper responseMapper,
+            UserRepository users,
+            BookingTransitionPolicy transitionPolicy,
+            BookingStatusHistoryRepository history,
+            ReviewRepository reviews,
+            NotificationRepository notifications,
+            AuditLogRepository auditLogs) {
         return new BookingServiceImpl(
                 bookings,
                 history,
@@ -249,8 +405,8 @@ class BookingServiceImplTest {
                 mock(CaretakerAvailabilityRepository.class),
                 payments,
                 reviews,
-                mock(NotificationRepository.class),
-                mock(AuditLogRepository.class),
+                notifications,
+                auditLogs,
                 responseMapper,
                 transitionPolicy,
                 mock(BookingIdempotencyRepository.class),

@@ -56,6 +56,12 @@ public class Booking {
     @Column(name = "cancellation_reason", length = 500)
     private String cancellationReason;
 
+    @Column(name = "response_deadline_at")
+    private Instant responseDeadlineAt;
+
+    @Column(name = "payment_deadline_at")
+    private Instant paymentDeadlineAt;
+
     @Column(name = "hourly_rate", nullable = false, precision = 10, scale = 2)
     private BigDecimal hourlyRate;
 
@@ -88,7 +94,8 @@ public class Booking {
             LocalDateTime endsAt,
             BigDecimal hourlyRate,
             String location,
-            String notes) {
+            String notes,
+            Instant responseDeadlineAt) {
         this.customer = customer;
         this.caretaker = caretaker;
         this.pet = pet;
@@ -99,6 +106,7 @@ public class Booking {
         this.location = location;
         this.notes = notes;
         this.status = BookingStatus.REQUESTED;
+        this.responseDeadlineAt = responseDeadlineAt;
     }
 
     public void transitionTo(BookingStatus status) {
@@ -110,6 +118,43 @@ public class Booking {
         if (status == BookingStatus.CANCELLED || status == BookingStatus.REJECTED) {
             this.cancellationReason = cancellationReason;
         }
+    }
+
+    /** The caretaker accepted: the request-response clock stops and the payment clock starts. */
+    public void markAccepted(Instant paymentDeadlineAt) {
+        this.status = BookingStatus.PENDING_PAYMENT;
+        this.paymentDeadlineAt = paymentDeadlineAt;
+    }
+
+    public void expire() {
+        this.status = BookingStatus.EXPIRED;
+    }
+
+    /** True once the caretaker response window (D-19: 2 hours) has passed without a reply. */
+    public boolean isResponseExpired(Instant now) {
+        return status == BookingStatus.REQUESTED
+                && responseDeadlineAt != null
+                && !now.isBefore(responseDeadlineAt);
+    }
+
+    /** True once the 15-minute payment window from caretaker acceptance has passed. */
+    public boolean isPaymentExpired(Instant now) {
+        return status == BookingStatus.PENDING_PAYMENT
+                && paymentDeadlineAt != null
+                && !now.isBefore(paymentDeadlineAt);
+    }
+
+    public boolean isExpired(Instant now) {
+        return isResponseExpired(now) || isPaymentExpired(now);
+    }
+
+    /**
+     * Status-independent deadline check, used by the payment path: a PAYMENT_FAILED retry carries
+     * the original acceptance deadline forward, so it must respect that deadline too, not just a
+     * booking still sitting in PENDING_PAYMENT.
+     */
+    public boolean isPastPaymentDeadline(Instant now) {
+        return paymentDeadlineAt != null && !now.isBefore(paymentDeadlineAt);
     }
 
     public Long getId() {
@@ -146,6 +191,14 @@ public class Booking {
 
     public String getCancellationReason() {
         return cancellationReason;
+    }
+
+    public Instant getResponseDeadlineAt() {
+        return responseDeadlineAt;
+    }
+
+    public Instant getPaymentDeadlineAt() {
+        return paymentDeadlineAt;
     }
 
     public BigDecimal getHourlyRate() {

@@ -11,12 +11,14 @@ public enum BookingStatus {
     REJECTED,
     PAYMENT_FAILED,
     REFUNDED,
+    EXPIRED,
     PENDING;
 
     public boolean requiresPayment() {
         return this != REQUESTED
                 && this != CANCELLED
                 && this != REJECTED
-                && this != REFUNDED;
+                && this != REFUNDED
+                && this != EXPIRED;
     }
 }

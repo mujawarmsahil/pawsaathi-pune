@@ -75,6 +75,11 @@ public class Payment {
         this.status = PaymentStatus.SUCCEEDED;
     }
 
+    public void markCapturedAfterExpiry(String paymentId) {
+        this.providerPaymentId = paymentId;
+        this.status = PaymentStatus.CAPTURED_AFTER_EXPIRY;
+    }
+
     public Long getId() {
         return id;
     }
