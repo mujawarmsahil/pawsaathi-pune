@@ -40,6 +40,7 @@ import java.util.Locale;
 public class AuthServiceImpl implements AuthService {
     private static final String INVALID_CREDENTIALS = "Email or password is incorrect.";
     private static final String SESSION_EXPIRED = "Your session expired. Please sign in again.";
+    private static final String REFRESH_TOKEN_REUSE_DETECTED = "REFRESH_TOKEN_REUSE_DETECTED";
 
     private final UserRepository users;
     private final RoleRepository roles;
@@ -148,11 +149,23 @@ public class AuthServiceImpl implements AuthService {
                 refreshTokens
                         .findLockedByTokenHash(hash(token))
                         .orElseThrow(() -> new UnauthorizedException(SESSION_EXPIRED));
+        if (stored.isRevoked()) {
+            // This exact token was already rotated away once. Presenting it again means it was
+            // copied or intercepted, so the whole chain it belongs to is treated as compromised.
+            refreshTokens.revokeAllForFamily(stored.getFamilyId(), now);
+            auditLogs.save(
+                    new AuditLog(
+                            stored.getUser(),
+                            REFRESH_TOKEN_REUSE_DETECTED,
+                            "USER",
+                            stored.getUser().getId()));
+            throw new UnauthorizedException(SESSION_EXPIRED);
+        }
         if (!stored.isUsableAt(now) || !canUseAccount(stored.getUser())) {
             throw new UnauthorizedException(SESSION_EXPIRED);
         }
         stored.revoke(now);
-        return issueSession(stored.getUser());
+        return issueSession(stored.getUser(), stored.getFamilyId());
     }
 
     @Override
@@ -199,12 +212,27 @@ public class AuthServiceImpl implements AuthService {
     }
 
     private AuthSession issueSession(AppUser user) {
+        return issueSession(user, rawToken -> {
+            Instant expiresAt =
+                    Instant.now().plus(Duration.ofDays(properties.jwt().refreshTokenDays()));
+            return RefreshToken.startFamily(user, hash(rawToken), expiresAt);
+        });
+    }
+
+    private AuthSession issueSession(AppUser user, String familyId) {
+        return issueSession(user, rawToken -> {
+            Instant expiresAt =
+                    Instant.now().plus(Duration.ofDays(properties.jwt().refreshTokenDays()));
+            return RefreshToken.rotate(user, hash(rawToken), expiresAt, familyId);
+        });
+    }
+
+    private AuthSession issueSession(
+            AppUser user, java.util.function.Function<String, RefreshToken> tokenFactory) {
         byte[] bytes = new byte[48];
         random.nextBytes(bytes);
         String rawToken = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
-        Instant expiresAt =
-                Instant.now().plus(Duration.ofDays(properties.jwt().refreshTokenDays()));
-        refreshTokens.save(new RefreshToken(user, hash(rawToken), expiresAt));
+        refreshTokens.save(tokenFactory.apply(rawToken));
         return new AuthSession(jwt.create(user), rawToken, toResponse(user));
     }
 
