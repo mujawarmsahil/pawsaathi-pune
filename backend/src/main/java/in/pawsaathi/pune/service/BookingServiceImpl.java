@@ -33,12 +33,14 @@ import in.pawsaathi.pune.repository.UserRepository;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.HexFormat;
@@ -50,7 +52,9 @@ import java.util.stream.Collectors;
 @Service
 public class BookingServiceImpl implements BookingService {
     private static final ZoneId BUSINESS_ZONE = ZoneId.of("Asia/Kolkata");
+    private static final Duration RESPONSE_WINDOW = Duration.ofHours(2);
     private static final Duration PAYMENT_HOLD = Duration.ofMinutes(15);
+    private static final int EXPIRY_SWEEP_BATCH_SIZE = 200;
     private static final List<BookingStatus> BLOCKING_STATUSES =
             List.of(
                     BookingStatus.PENDING_PAYMENT,
@@ -161,7 +165,8 @@ public class BookingServiceImpl implements BookingService {
             return responseMapper.toResponse(existing, paymentStatusFor(existing));
         }
 
-        LocalDateTime now = LocalDateTime.now(BUSINESS_ZONE);
+        Instant instant = Instant.now();
+        LocalDateTime now = LocalDateTime.ofInstant(instant, BUSINESS_ZONE);
         if (!request.startsAt().isAfter(now)
                 || !request.endsAt().isAfter(request.startsAt())
                 || !request.startsAt().toLocalDate().equals(request.endsAt().toLocalDate())) {
@@ -207,11 +212,7 @@ public class BookingServiceImpl implements BookingService {
             throw new ConflictException("This caretaker has not marked that time as available.");
         }
         if (bookings.hasOverlappingBooking(
-                caretaker.getId(),
-                BLOCKING_STATUSES,
-                request.startsAt(),
-                request.endsAt(),
-                java.time.Instant.now().minus(PAYMENT_HOLD))) {
+                caretaker.getId(), BLOCKING_STATUSES, request.startsAt(), request.endsAt(), instant)) {
             throw new ConflictException("This caretaker is already booked for that time.");
         }
 
@@ -226,7 +227,8 @@ public class BookingServiceImpl implements BookingService {
                                 request.endsAt(),
                                 rate,
                                 request.location().trim(),
-                                clean(request.notes())));
+                                clean(request.notes()),
+                                instant.plus(RESPONSE_WINDOW)));
         history.save(
                 new BookingStatusHistory(
                         booking,
@@ -272,6 +274,13 @@ public class BookingServiceImpl implements BookingService {
         Booking booking =
                 bookings.findLockedById(bookingId)
                         .orElseThrow(() -> new NotFoundException("Booking not found."));
+        Instant now = Instant.now();
+        if (booking.isExpired(now)) {
+            lazilyExpire(booking, now);
+            throw new ConflictException(
+                    "This booking has expired and the slot was released. It cannot be acted on"
+                        + " anymore.");
+        }
         BookingStatus current = booking.getStatus();
         if (!transitionPolicy.allows(
                 actor.getId(),
@@ -297,7 +306,11 @@ public class BookingServiceImpl implements BookingService {
                             ? "A decline reason is required."
                             : "A cancellation reason is required.");
         }
-        booking.transitionTo(nextStatus, cancellationReason);
+        if (current == BookingStatus.REQUESTED && nextStatus == BookingStatus.PENDING_PAYMENT) {
+            booking.markAccepted(now.plus(PAYMENT_HOLD));
+        } else {
+            booking.transitionTo(nextStatus, cancellationReason);
+        }
         history.save(
                 new BookingStatusHistory(
                         booking, current, nextStatus, actor, cancellationReason));
@@ -317,6 +330,58 @@ public class BookingServiceImpl implements BookingService {
                                 + ".",
                         "BOOKING"));
         return responseMapper.toResponse(booking, paymentStatusFor(booking));
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public List<Long> findExpiredCandidateIds(int limit) {
+        return bookings.findExpiredCandidateIds(
+                Instant.now(), PageRequest.of(0, Math.min(limit, EXPIRY_SWEEP_BATCH_SIZE)));
+    }
+
+    @Override
+    @Transactional
+    public int expireIfOverdue(long bookingId) {
+        Instant now = Instant.now();
+        Booking booking = bookings.findLockedById(bookingId).orElse(null);
+        if (booking == null || !booking.isExpired(now)) {
+            return 0;
+        }
+        lazilyExpire(booking, now);
+        return 1;
+    }
+
+    /**
+     * Finalizes an overdue REQUESTED or PENDING_PAYMENT booking to the terminal EXPIRED state so
+     * it can never confirm, revive, or reclaim the slot (D-19, D-13/D-17). Called both lazily, when
+     * an actor touches an overdue booking, and by the scheduled sweep in BookingExpiryJob, so that
+     * a late job can never allow an expired accept or payment.
+     */
+    private void lazilyExpire(Booking booking, Instant now) {
+        BookingStatus previous = booking.getStatus();
+        booking.expire();
+        history.save(
+                new BookingStatusHistory(
+                        booking,
+                        previous,
+                        BookingStatus.EXPIRED,
+                        null,
+                        previous == BookingStatus.REQUESTED
+                                ? "Caretaker did not respond within the response window."
+                                : "Payment was not completed within the payment window."));
+        notifications.save(
+                new Notification(
+                        booking.getCustomer(),
+                        "Booking expired",
+                        "Booking #" + booking.getId() + " expired and the slot was released.",
+                        "BOOKING"));
+        notifications.save(
+                new Notification(
+                        booking.getCaretaker(),
+                        "Booking expired",
+                        "Booking #" + booking.getId() + " expired and the slot was released.",
+                        "BOOKING"));
+        auditLogs.save(new AuditLog(null, "BOOKING_EXPIRED", "BOOKING", booking.getId()));
     }
 
     private Map<Long, Review> reviewsByBookingId(List<Booking> bookingList) {

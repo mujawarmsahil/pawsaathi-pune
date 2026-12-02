@@ -33,6 +33,7 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.Instant;
 import java.util.HexFormat;
 import java.util.Map;
 
@@ -48,6 +49,7 @@ public class PaymentServiceImpl implements PaymentService {
     private final UserRepository users;
     private final NotificationRepository notifications;
     private final AuditLogRepository auditLogs;
+    private final BookingService bookingService;
     private final ObjectMapper mapper;
     private final RestClient http;
     private final String keyId;
@@ -62,6 +64,7 @@ public class PaymentServiceImpl implements PaymentService {
             UserRepository users,
             NotificationRepository notifications,
             AuditLogRepository auditLogs,
+            BookingService bookingService,
             ObjectMapper mapper,
             @Value("${app.razorpay.key-id:}") String keyId,
             @Value("${app.razorpay.key-secret:}") String keySecret,
@@ -73,6 +76,7 @@ public class PaymentServiceImpl implements PaymentService {
         this.users = users;
         this.notifications = notifications;
         this.auditLogs = auditLogs;
+        this.bookingService = bookingService;
         this.mapper = mapper;
         this.keyId = keyId;
         this.keySecret = keySecret;
@@ -91,6 +95,11 @@ public class PaymentServiceImpl implements PaymentService {
         if (booking.getStatus() != BookingStatus.PENDING_PAYMENT
                 && booking.getStatus() != BookingStatus.PAYMENT_FAILED) {
             throw new ConflictException("This booking is not awaiting payment.");
+        }
+        if (booking.isPastPaymentDeadline(Instant.now())) {
+            bookingService.expireIfOverdue(bookingId);
+            throw new ConflictException(
+                    "This booking's payment window has expired. The slot was released.");
         }
         long minutes =
                 java.time.Duration.between(booking.getStartsAt(), booking.getEndsAt()).toMinutes();
@@ -169,7 +178,8 @@ public class PaymentServiceImpl implements PaymentService {
         if (!constantTime(expected, request.razorpaySignature())) {
             throw new PaymentException("Payment signature could not be verified.");
         }
-        if (payment.getStatus() == PaymentStatus.SUCCEEDED) {
+        if (payment.getStatus() == PaymentStatus.SUCCEEDED
+                || payment.getStatus() == PaymentStatus.CAPTURED_AFTER_EXPIRY) {
             if (!request.razorpayPaymentId().equals(payment.getProviderPaymentId())) {
                 throw new ConflictException(
                         "A different payment has already completed for this booking.");
@@ -178,6 +188,13 @@ public class PaymentServiceImpl implements PaymentService {
         }
         if (booking.getStatus() != BookingStatus.PENDING_PAYMENT) {
             throw new ConflictException("This booking is no longer awaiting payment.");
+        }
+        if (booking.isPastPaymentDeadline(Instant.now())) {
+            // The checkout signature is genuine, so the provider likely captured funds, but the
+            // deadline already passed: the booking stays expired and this is recorded for manual
+            // reconciliation rather than silently confirming a slot that may have been rebooked.
+            recordCapturedAfterExpiry(booking, payment, request.razorpayPaymentId());
+            return booking.getId();
         }
         confirmPayment(booking, payment, request.razorpayPaymentId());
         return booking.getId();
@@ -226,7 +243,8 @@ public class PaymentServiceImpl implements PaymentService {
         Booking booking =
                 bookings.findLockedById(payment.getBooking().getId())
                         .orElseThrow(() -> new NotFoundException("Booking not found."));
-        if (payment.getStatus() == PaymentStatus.SUCCEEDED) {
+        if (payment.getStatus() == PaymentStatus.SUCCEEDED
+                || payment.getStatus() == PaymentStatus.CAPTURED_AFTER_EXPIRY) {
             if (!paymentId.equals(payment.getProviderPaymentId())) {
                 throw new ConflictException(
                         "A different payment has already completed for this booking.");
@@ -235,6 +253,10 @@ public class PaymentServiceImpl implements PaymentService {
         }
         if (booking.getStatus() != BookingStatus.PENDING_PAYMENT) {
             throw new ConflictException("Booking is not awaiting payment.");
+        }
+        if (booking.isPastPaymentDeadline(Instant.now())) {
+            recordCapturedAfterExpiry(booking, payment, paymentId);
+            return true;
         }
         confirmPayment(booking, payment, paymentId);
         return true;
@@ -265,6 +287,34 @@ public class PaymentServiceImpl implements PaymentService {
         auditLogs.save(
                 new AuditLog(
                         booking.getCustomer(), "PAYMENT_CONFIRMED", "BOOKING", booking.getId()));
+    }
+
+    /**
+     * Records a provider capture that arrived after the booking's payment deadline. The booking
+     * is finalized to EXPIRED (if the sweep has not already done so) and never confirmed from
+     * here; the captured funds are tracked on the payment row for manual reconciliation. Refund
+     * execution is a separate, not-yet-implemented unit of work pending the provider/funds-flow
+     * decisions (D-02/D-03).
+     */
+    private void recordCapturedAfterExpiry(Booking booking, Payment payment, String paymentId) {
+        payment.markCapturedAfterExpiry(paymentId);
+        payments.save(payment);
+        bookingService.expireIfOverdue(booking.getId());
+        auditLogs.save(
+                new AuditLog(
+                        booking.getCustomer(),
+                        "PAYMENT_CAPTURED_AFTER_EXPIRY",
+                        "BOOKING",
+                        booking.getId()));
+        notifications.save(
+                new Notification(
+                        booking.getCustomer(),
+                        "Payment received after the booking expired",
+                        "Your payment for booking #"
+                                + booking.getId()
+                                + " was received after its payment window expired. Support will"
+                                + " follow up about next steps.",
+                        "PAYMENT"));
     }
 
     private void requireConfiguration(String... values) {
