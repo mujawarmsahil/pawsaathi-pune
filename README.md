@@ -157,6 +157,6 @@ npm run build
 
 ## Notes
 
-- Public registration supports customers and caretakers; administrators must be provisioned operationally.
+- Public registration supports customers and caretakers only; there is no admin role on that endpoint. The first administrator is created on backend boot by setting `ADMIN_BOOTSTRAP_EMAIL` and `ADMIN_BOOTSTRAP_PASSWORD` (see `backend/.env.example`); this is a no-op once any admin account exists, so it is safe to leave set.
 - Razorpay credentials are optional for browsing and non-payment development flows. Use test-mode credentials for payment testing.
 - Production use requires additional operational work, including HTTPS, secret management, backups, provider configuration, and the unfinished features noted above.
