@@ -3,6 +3,7 @@ package in.pawsaathi.pune.service;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -82,6 +83,7 @@ class PaymentServiceImplTest {
         AuditLogRepository auditLogs = mock(AuditLogRepository.class);
         NotificationRepository notifications = mock(NotificationRepository.class);
         RazorpayClient razorpay = mock(RazorpayClient.class);
+        RefundService refundService = mock(RefundService.class);
         Booking booking = mock(Booking.class);
         AppUser customer = mock(AppUser.class);
         when(customer.getId()).thenReturn(5L);
@@ -99,7 +101,15 @@ class PaymentServiceImplTest {
         when(razorpay.fetchPayment("pay_xyz"))
                 .thenReturn(capturedPaymentNode("order_abc", 49900));
         PaymentServiceImpl service =
-                service(bookings, payments, bookingService, razorpay, auditLogs, notifications);
+                service(
+                        bookings,
+                        payments,
+                        mock(PaymentWebhookEventRepository.class),
+                        bookingService,
+                        refundService,
+                        razorpay,
+                        auditLogs,
+                        notifications);
         String signature = hmac(KEY_SECRET, "order_abc|pay_xyz");
 
         long bookingId =
@@ -110,6 +120,7 @@ class PaymentServiceImplTest {
         verify(payment).markCapturedAfterExpiry("pay_xyz");
         verify(payments).save(payment);
         verify(bookingService).expireIfOverdue(21L);
+        verify(refundService).createForLateCapture(eq(payment), any());
         verify(booking, never()).transitionTo(BookingStatus.CONFIRMED);
         verify(auditLogs).save(any(AuditLog.class));
         verify(notifications).save(any(Notification.class));
@@ -234,6 +245,26 @@ class PaymentServiceImplTest {
             RazorpayClient razorpay,
             AuditLogRepository auditLogs,
             NotificationRepository notifications) {
+        return service(
+                bookings,
+                payments,
+                webhookEvents,
+                bookingService,
+                mock(RefundService.class),
+                razorpay,
+                auditLogs,
+                notifications);
+    }
+
+    private PaymentServiceImpl service(
+            BookingRepository bookings,
+            PaymentRepository payments,
+            PaymentWebhookEventRepository webhookEvents,
+            BookingService bookingService,
+            RefundService refundService,
+            RazorpayClient razorpay,
+            AuditLogRepository auditLogs,
+            NotificationRepository notifications) {
         return new PaymentServiceImpl(
                 bookings,
                 mock(BookingStatusHistoryRepository.class),
@@ -243,6 +274,7 @@ class PaymentServiceImplTest {
                 notifications,
                 auditLogs,
                 bookingService,
+                refundService,
                 razorpay,
                 new ObjectMapper(),
                 KEY_ID,
