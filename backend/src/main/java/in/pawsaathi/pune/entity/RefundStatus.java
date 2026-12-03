@@ -5,5 +5,7 @@ public enum RefundStatus {
     PROCESSING,
     COMPLETED,
     FAILED,
-    REJECTED
+    REJECTED,
+    /** The provider call timed out or returned an ambiguous result; must be reconciled before retrying. */
+    RECONCILIATION_REQUIRED
 }

@@ -49,6 +49,7 @@ public class PaymentServiceImpl implements PaymentService {
     private final NotificationRepository notifications;
     private final AuditLogRepository auditLogs;
     private final BookingService bookingService;
+    private final RefundService refundService;
     private final RazorpayClient razorpay;
     private final ObjectMapper mapper;
     private final String keyId;
@@ -64,6 +65,7 @@ public class PaymentServiceImpl implements PaymentService {
             NotificationRepository notifications,
             AuditLogRepository auditLogs,
             BookingService bookingService,
+            RefundService refundService,
             RazorpayClient razorpay,
             ObjectMapper mapper,
             @Value("${app.razorpay.key-id:}") String keyId,
@@ -77,6 +79,7 @@ public class PaymentServiceImpl implements PaymentService {
         this.notifications = notifications;
         this.auditLogs = auditLogs;
         this.bookingService = bookingService;
+        this.refundService = refundService;
         this.razorpay = razorpay;
         this.mapper = mapper;
         this.keyId = keyId;
@@ -297,6 +300,8 @@ public class PaymentServiceImpl implements PaymentService {
         payment.markCapturedAfterExpiry(paymentId);
         payments.save(payment);
         bookingService.expireIfOverdue(booking.getId());
+        refundService.createForLateCapture(
+                payment, "Captured after booking #" + booking.getId() + " expired");
         auditLogs.save(
                 new AuditLog(
                         booking.getCustomer(),
