@@ -15,8 +15,12 @@ import in.pawsaathi.pune.repository.RefundRepository;
 import in.pawsaathi.pune.repository.UserRepository;
 
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 
 /**
@@ -28,20 +32,31 @@ import java.util.List;
  */
 @Service
 public class RefundServiceImpl implements RefundService {
+    /**
+     * How long an attempt claim blocks other retries. A claim that outlives this window belongs to
+     * a crashed or abandoned attempt; a later retry still reconciles with the provider before it
+     * submits anything, so an expired claim cannot cause a second refund.
+     */
+    static final Duration ATTEMPT_CLAIM_WINDOW = Duration.ofMinutes(2);
+
     private final RefundRepository refunds;
     private final UserRepository users;
     private final AuditLogRepository auditLogs;
     private final RazorpayClient razorpay;
+    /** Provider calls run between short transactions, never inside one; see retry(). */
+    private final TransactionTemplate tx;
 
     public RefundServiceImpl(
             RefundRepository refunds,
             UserRepository users,
             AuditLogRepository auditLogs,
-            RazorpayClient razorpay) {
+            RazorpayClient razorpay,
+            PlatformTransactionManager transactionManager) {
         this.refunds = refunds;
         this.users = users;
         this.auditLogs = auditLogs;
         this.razorpay = razorpay;
+        this.tx = new TransactionTemplate(transactionManager);
     }
 
     @Override
@@ -67,25 +82,62 @@ public class RefundServiceImpl implements RefundService {
                         .orElseThrow(() -> new NotFoundException("Refund not found.")));
     }
 
+    /**
+     * Three phases, so no database row lock is held across the provider call:
+     * 1. claim the attempt under a lock (fails fast if another attempt is in flight);
+     * 2. talk to the provider with no transaction open;
+     * 3. re-lock, record the outcome, release the claim, and audit.
+     * A provider failure or timeout is an unknown outcome and is recorded as
+     * RECONCILIATION_REQUIRED, never as success or permanent failure.
+     */
     @Override
-    @Transactional
     public RefundResponse retry(long refundId, long adminUserId) {
-        AppUser admin =
-                users.findById(adminUserId)
-                        .orElseThrow(() -> new NotFoundException("Account not found."));
+        Attempt attempt = tx.execute(status -> claimAttempt(refundId));
+        JsonNode outcome;
+        try {
+            outcome = resolveProviderOutcome(attempt);
+        } catch (Exception exception) {
+            outcome = null;
+        }
+        JsonNode finalOutcome = outcome;
+        return tx.execute(status -> recordAttempt(refundId, adminUserId, finalOutcome));
+    }
+
+    private Attempt claimAttempt(long refundId) {
         Refund refund =
                 refunds.findLockedById(refundId)
                         .orElseThrow(() -> new NotFoundException("Refund not found."));
         if (refund.getStatus() == RefundStatus.COMPLETED) {
             throw new ConflictException("This refund has already been completed.");
         }
-        try {
-            applyOutcome(refund, resolveProviderOutcome(refund));
-        } catch (Exception exception) {
-            // A timeout or unreadable response is an unknown outcome, never a success or a
-            // permanent failure; it must be reconciled (by fetching status) before any retry.
-            refund.markReconciliationRequired();
+        Instant now = Instant.now();
+        if (refund.isAttemptInFlight(now, ATTEMPT_CLAIM_WINDOW)) {
+            throw new ConflictException("A refund attempt for this case is already in progress.");
         }
+        if (refund.getStatus() == RefundStatus.FAILED) {
+            // The provider already rejected that refund, so its reference must not be re-checked.
+            refund.clearProviderReference();
+        }
+        refund.startAttempt(now);
+        return new Attempt(
+                refund.getPayment().getProviderPaymentId(),
+                refund.getProviderReference(),
+                refund.getAmount().movePointRight(2).longValueExact());
+    }
+
+    private RefundResponse recordAttempt(long refundId, long adminUserId, JsonNode outcome) {
+        AppUser admin =
+                users.findById(adminUserId)
+                        .orElseThrow(() -> new NotFoundException("Account not found."));
+        Refund refund =
+                refunds.findLockedById(refundId)
+                        .orElseThrow(() -> new NotFoundException("Refund not found."));
+        if (outcome == null) {
+            refund.markReconciliationRequired();
+        } else {
+            applyOutcome(refund, outcome);
+        }
+        refund.endAttempt();
         auditLogs.save(
                 new AuditLog(
                         admin,
@@ -95,26 +147,26 @@ public class RefundServiceImpl implements RefundService {
         return toResponse(refund);
     }
 
+    /** What the provider phase needs, captured under the claim. */
+    private record Attempt(String providerPaymentId, String providerReference, long amountPaise) {}
+
     /**
      * Returns the provider's view of this refund case, submitting a new refund only when the
      * provider provably holds no live one. Any exception propagates, so an unknown outcome (e.g.
      * a timed-out lookup) can never fall through to a second submission.
      */
-    private JsonNode resolveProviderOutcome(Refund refund) {
-        String paymentId = refund.getPayment().getProviderPaymentId();
-        if (refund.getProviderReference() != null && refund.getStatus() != RefundStatus.FAILED) {
+    private JsonNode resolveProviderOutcome(Attempt attempt) {
+        if (attempt.providerReference() != null) {
             // A previous attempt reached the provider and has not failed: reconcile that attempt.
-            return razorpay.fetchRefundStatus(refund.getProviderReference());
+            return razorpay.fetchRefundStatus(attempt.providerReference());
         }
         // No usable reference. A submission may have reached the provider even though we never
         // received its response, so adopt any live refund for this payment before submitting.
-        JsonNode live = findLiveProviderRefund(paymentId);
+        JsonNode live = findLiveProviderRefund(attempt.providerPaymentId());
         if (live != null) {
             return live;
         }
-        refund.clearProviderReference();
-        return razorpay.submitRefund(
-                paymentId, refund.getAmount().movePointRight(2).longValueExact());
+        return razorpay.submitRefund(attempt.providerPaymentId(), attempt.amountPaise());
     }
 
     private JsonNode findLiveProviderRefund(String paymentId) {

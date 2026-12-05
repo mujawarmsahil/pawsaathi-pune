@@ -61,6 +61,10 @@ public class Refund {
     @Column(nullable = false)
     private long version;
 
+    /** Set while a retry is talking to the provider; cleared when its outcome is recorded. */
+    @Column(name = "in_flight_since")
+    private Instant inFlightSince;
+
     protected Refund() {}
 
     public Refund(Payment payment, BigDecimal amount, String reason) {
@@ -76,6 +80,19 @@ public class Refund {
     /** Drops a reference to a refund the provider reported as failed, before a fresh submission. */
     public void clearProviderReference() {
         this.providerReference = null;
+    }
+
+    public void startAttempt(Instant now) {
+        this.inFlightSince = now;
+    }
+
+    public void endAttempt() {
+        this.inFlightSince = null;
+    }
+
+    /** True while another attempt holds a claim that has not yet gone stale. */
+    public boolean isAttemptInFlight(Instant now, java.time.Duration window) {
+        return inFlightSince != null && inFlightSince.plus(window).isAfter(now);
     }
 
     public void markPending() {
