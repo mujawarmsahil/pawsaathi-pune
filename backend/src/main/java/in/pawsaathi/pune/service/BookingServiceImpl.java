@@ -1,6 +1,7 @@
 package in.pawsaathi.pune.service;
 
 import in.pawsaathi.pune.exception.BadRequestException;
+import in.pawsaathi.pune.exception.BookingExpiredException;
 import in.pawsaathi.pune.exception.ConflictException;
 import in.pawsaathi.pune.exception.ForbiddenException;
 import in.pawsaathi.pune.exception.InvalidStateTransitionException;
@@ -260,8 +261,10 @@ public class BookingServiceImpl implements BookingService {
         }
     }
 
+    // noRollbackFor: the expired branch below writes the expiry and then throws. Nothing is written
+    // before that check, so committing on this exception keeps the expiry instead of losing it.
     @Override
-    @Transactional
+    @Transactional(noRollbackFor = BookingExpiredException.class)
     public BookingResponse changeStatus(
             long currentUserId,
             String role,
@@ -277,7 +280,7 @@ public class BookingServiceImpl implements BookingService {
         Instant now = Instant.now();
         if (booking.isExpired(now)) {
             lazilyExpire(booking, now);
-            throw new ConflictException(
+            throw new BookingExpiredException(
                     "This booking has expired and the slot was released. It cannot be acted on"
                         + " anymore.");
         }

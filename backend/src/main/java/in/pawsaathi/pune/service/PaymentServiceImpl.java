@@ -26,7 +26,9 @@ import in.pawsaathi.pune.repository.UserRepository;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -55,6 +57,12 @@ public class PaymentServiceImpl implements PaymentService {
     private final String keyId;
     private final String keySecret;
     private final String webhookSecret;
+    /**
+     * Provider calls are made between short transactions, never inside one. Each phase below
+     * re-validates state under a row lock, so nothing decided before a provider call is trusted
+     * after it without a re-check.
+     */
+    private final TransactionTemplate tx;
 
     public PaymentServiceImpl(
             BookingRepository bookings,
@@ -67,10 +75,12 @@ public class PaymentServiceImpl implements PaymentService {
             BookingService bookingService,
             RefundService refundService,
             RazorpayClient razorpay,
+            PlatformTransactionManager transactionManager,
             ObjectMapper mapper,
             @Value("${app.razorpay.key-id:}") String keyId,
             @Value("${app.razorpay.key-secret:}") String keySecret,
             @Value("${app.razorpay.webhook-secret:}") String webhookSecret) {
+        this.tx = new TransactionTemplate(transactionManager);
         this.bookings = bookings;
         this.history = history;
         this.payments = payments;
@@ -88,35 +98,20 @@ public class PaymentServiceImpl implements PaymentService {
     }
 
     @Override
-    @Transactional
     public PaymentOrderResponse createOrder(long customerId, long bookingId) {
         requireConfiguration(keyId, keySecret);
-        Booking booking =
-                bookings.findLockedById(bookingId)
-                        .filter(candidate -> candidate.getCustomer().getId().equals(customerId))
-                        .orElseThrow(() -> new NotFoundException("Booking not found."));
-        if (booking.getStatus() != BookingStatus.PENDING_PAYMENT
-                && booking.getStatus() != BookingStatus.PAYMENT_FAILED) {
-            throw new ConflictException("This booking is not awaiting payment.");
-        }
-        if (booking.isPastPaymentDeadline(Instant.now())) {
-            bookingService.expireIfOverdue(bookingId);
+        // Phase 1 (transaction, read-only apart from the lazy expiry): validate and price.
+        OrderPlan plan = tx.execute(status -> planOrder(customerId, bookingId));
+        if (plan.expired()) {
             throw new ConflictException(
                     "This booking's payment window has expired. The slot was released.");
         }
-        long minutes =
-                java.time.Duration.between(booking.getStartsAt(), booking.getEndsAt()).toMinutes();
-        BigDecimal amount =
-                booking.getHourlyRate()
-                        .multiply(BigDecimal.valueOf(minutes))
-                        .divide(BigDecimal.valueOf(60), 2, RoundingMode.HALF_UP);
-        long amountPaise = amount.movePointRight(2).longValueExact();
-
+        // Phase 2 (no transaction open): the provider call.
         JsonNode order;
         try {
             order =
                     razorpay.createOrder(
-                            amountPaise,
+                            plan.amountPaise(),
                             "INR",
                             "pawsaathi-booking-" + bookingId,
                             Map.of("booking_id", Long.toString(bookingId)));
@@ -126,14 +121,60 @@ public class PaymentServiceImpl implements PaymentService {
         }
         if (order == null
                 || !order.path("id").isTextual()
-                || order.path("amount").asLong(-1) != amountPaise
+                || order.path("amount").asLong(-1) != plan.amountPaise()
                 || !"INR".equals(order.path("currency").asText())) {
             throw new PaymentException("Payment provider returned an invalid order.");
         }
+        // Phase 3 (transaction): re-lock and re-check, because the booking may have moved on
+        // while the provider call was in flight.
+        PaymentOrderResponse response = tx.execute(status -> attachOrder(plan, order));
+        if (response == null) {
+            throw new ConflictException(
+                    "This booking's payment window has expired. The slot was released.");
+        }
+        return response;
+    }
 
+    private OrderPlan planOrder(long customerId, long bookingId) {
+        Booking booking =
+                bookings.findLockedById(bookingId)
+                        .filter(candidate -> candidate.getCustomer().getId().equals(customerId))
+                        .orElseThrow(() -> new NotFoundException("Booking not found."));
+        if (booking.getStatus() != BookingStatus.PENDING_PAYMENT
+                && booking.getStatus() != BookingStatus.PAYMENT_FAILED) {
+            throw new ConflictException("This booking is not awaiting payment.");
+        }
+        if (booking.isPastPaymentDeadline(Instant.now())) {
+            // Committed by the surrounding transaction because we return instead of throwing.
+            bookingService.expireIfOverdue(bookingId);
+            return OrderPlan.expiredPlan();
+        }
+        long minutes =
+                java.time.Duration.between(booking.getStartsAt(), booking.getEndsAt()).toMinutes();
+        BigDecimal amount =
+                booking.getHourlyRate()
+                        .multiply(BigDecimal.valueOf(minutes))
+                        .divide(BigDecimal.valueOf(60), 2, RoundingMode.HALF_UP);
+        return new OrderPlan(
+                false, bookingId, amount, amount.movePointRight(2).longValueExact());
+    }
+
+    /** Returns null when the booking expired while the provider call was in flight. */
+    private PaymentOrderResponse attachOrder(OrderPlan plan, JsonNode order) {
+        Booking booking =
+                bookings.findLockedById(plan.bookingId())
+                        .orElseThrow(() -> new NotFoundException("Booking not found."));
+        if (booking.getStatus() != BookingStatus.PENDING_PAYMENT
+                && booking.getStatus() != BookingStatus.PAYMENT_FAILED) {
+            throw new ConflictException("This booking is no longer awaiting payment.");
+        }
+        if (booking.isPastPaymentDeadline(Instant.now())) {
+            bookingService.expireIfOverdue(plan.bookingId());
+            return null;
+        }
         Payment payment =
-                payments.findLockedByBookingId(bookingId)
-                        .orElseGet(() -> new Payment(booking, amount));
+                payments.findLockedByBookingId(plan.bookingId())
+                        .orElseGet(() -> new Payment(booking, plan.amount()));
         if (payment.getStatus() == PaymentStatus.SUCCEEDED) {
             throw new ConflictException("This booking has already been paid.");
         }
@@ -149,13 +190,36 @@ public class PaymentServiceImpl implements PaymentService {
                             booking.getCustomer(),
                             "Payment retry started"));
         }
-        return new PaymentOrderResponse(keyId, payment.getProviderOrderId(), amountPaise, "INR");
+        return new PaymentOrderResponse(keyId, payment.getProviderOrderId(), plan.amountPaise(), "INR");
+    }
+
+    /** What phase 2 of createOrder needs, captured under phase 1's lock. */
+    private record OrderPlan(boolean expired, long bookingId, BigDecimal amount, long amountPaise) {
+        static OrderPlan expiredPlan() {
+            return new OrderPlan(true, 0L, BigDecimal.ZERO, 0L);
+        }
     }
 
     @Override
-    @Transactional
     public long verify(long customerId, VerifyPaymentRequest request) {
         requireConfiguration(keySecret);
+        // Phase 1 (transaction, read-only): ownership, order match, signature, state.
+        VerifyPlan plan = tx.execute(status -> planVerification(customerId, request));
+        if (plan.alreadyCompleted()) {
+            return plan.bookingId();
+        }
+        // Phase 2 (no transaction open): the checkout signature only proves the browser's claim
+        // is authentic, not that the provider captured the funds (Razorpay's own guidance
+        // distinguishes the two). Ask the provider before treating anything as captured.
+        JsonNode providerPayment = fetchPayment(request.razorpayPaymentId());
+        requireMatchingCapturedPayment(
+                providerPayment, plan.amountPaise(), request.razorpayOrderId());
+        // Phase 3 (transaction): re-lock and re-check, since a webhook or a concurrent request
+        // may have completed the payment while the provider call was in flight.
+        return tx.execute(status -> confirmVerified(customerId, request));
+    }
+
+    private VerifyPlan planVerification(long customerId, VerifyPaymentRequest request) {
         Booking booking =
                 bookings.findLockedById(request.bookingId())
                         .filter(candidate -> candidate.getCustomer().getId().equals(customerId))
@@ -177,16 +241,35 @@ public class PaymentServiceImpl implements PaymentService {
                 throw new ConflictException(
                         "A different payment has already completed for this booking.");
             }
+            return VerifyPlan.completed(booking.getId());
+        }
+        if (booking.getStatus() != BookingStatus.PENDING_PAYMENT) {
+            throw new ConflictException("This booking is no longer awaiting payment.");
+        }
+        return VerifyPlan.pending(
+                booking.getId(),
+                payment.getAmount().movePointRight(2).longValueExact());
+    }
+
+    private long confirmVerified(long customerId, VerifyPaymentRequest request) {
+        Booking booking =
+                bookings.findLockedById(request.bookingId())
+                        .filter(candidate -> candidate.getCustomer().getId().equals(customerId))
+                        .orElseThrow(() -> new NotFoundException("Booking not found."));
+        Payment payment =
+                payments.findLockedByBookingId(request.bookingId())
+                        .orElseThrow(() -> new NotFoundException("Payment order not found."));
+        if (payment.getStatus() == PaymentStatus.SUCCEEDED
+                || payment.getStatus() == PaymentStatus.CAPTURED_AFTER_EXPIRY) {
+            if (!request.razorpayPaymentId().equals(payment.getProviderPaymentId())) {
+                throw new ConflictException(
+                        "A different payment has already completed for this booking.");
+            }
             return booking.getId();
         }
         if (booking.getStatus() != BookingStatus.PENDING_PAYMENT) {
             throw new ConflictException("This booking is no longer awaiting payment.");
         }
-        // The checkout signature only proves the browser's claim is authentic, not that the
-        // provider actually captured the funds (Razorpay's own guidance distinguishes the two).
-        // Fetch the authoritative payment status before treating anything as captured.
-        JsonNode providerPayment = fetchPayment(request.razorpayPaymentId());
-        requireMatchingCapturedPayment(providerPayment, payment, request.razorpayOrderId());
         if (booking.isPastPaymentDeadline(Instant.now())) {
             // The provider confirms a real capture, but the deadline already passed: the booking
             // stays expired and this is recorded for manual reconciliation rather than silently
@@ -196,6 +279,17 @@ public class PaymentServiceImpl implements PaymentService {
         }
         confirmPayment(booking, payment, request.razorpayPaymentId());
         return booking.getId();
+    }
+
+    /** What phase 3 of verify needs, captured under phase 1's lock. */
+    private record VerifyPlan(boolean alreadyCompleted, long bookingId, long amountPaise) {
+        static VerifyPlan completed(long bookingId) {
+            return new VerifyPlan(true, bookingId, 0L);
+        }
+
+        static VerifyPlan pending(long bookingId, long amountPaise) {
+            return new VerifyPlan(false, bookingId, amountPaise);
+        }
     }
 
     @Override
@@ -345,11 +439,10 @@ public class PaymentServiceImpl implements PaymentService {
     }
 
     private void requireMatchingCapturedPayment(
-            JsonNode providerPayment, Payment payment, String expectedOrderId) {
+            JsonNode providerPayment, long expectedPaise, String expectedOrderId) {
         boolean captured =
                 providerPayment.path("captured").asBoolean(false)
                         || "captured".equals(providerPayment.path("status").asText(""));
-        long expectedPaise = payment.getAmount().movePointRight(2).longValueExact();
         boolean matches =
                 captured
                         && expectedOrderId.equals(providerPayment.path("order_id").asText(""))
