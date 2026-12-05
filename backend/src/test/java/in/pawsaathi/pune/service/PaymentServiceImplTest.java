@@ -127,6 +127,84 @@ class PaymentServiceImplTest {
     }
 
     @Test
+    void createOrderPersistsNothingWhenTheBookingChangedWhileTheProviderCallWasInFlight() {
+        BookingRepository bookings = mock(BookingRepository.class);
+        PaymentRepository payments = mock(PaymentRepository.class);
+        RazorpayClient razorpay = mock(RazorpayClient.class);
+        AppUser customer = mock(AppUser.class);
+        when(customer.getId()).thenReturn(5L);
+        Booking before = bookingFor(customer, BookingStatus.PENDING_PAYMENT);
+        Booking after = bookingFor(customer, BookingStatus.CANCELLED);
+        when(bookings.findLockedById(21L)).thenReturn(Optional.of(before), Optional.of(after));
+        when(razorpay.createOrder(
+                        org.mockito.ArgumentMatchers.anyLong(), any(), any(), any()))
+                .thenReturn(orderNode("order_new", 40000));
+        PaymentServiceImpl service =
+                service(bookings, payments, mock(BookingService.class), razorpay);
+
+        assertThrows(ConflictException.class, () -> service.createOrder(5L, 21L));
+
+        verify(payments, never()).save(any());
+    }
+
+    @Test
+    void verifyDoesNotConfirmAgainWhenTheWebhookCompletedThePaymentDuringTheProviderCall() {
+        BookingRepository bookings = mock(BookingRepository.class);
+        PaymentRepository payments = mock(PaymentRepository.class);
+        RazorpayClient razorpay = mock(RazorpayClient.class);
+        AppUser customer = mock(AppUser.class);
+        when(customer.getId()).thenReturn(5L);
+        Booking booking = bookingFor(customer, BookingStatus.PENDING_PAYMENT);
+        when(bookings.findLockedById(21L)).thenReturn(Optional.of(booking));
+        Payment pending = mock(Payment.class);
+        when(pending.getStatus()).thenReturn(PaymentStatus.PENDING);
+        when(pending.getProviderOrderId()).thenReturn("order_abc");
+        when(pending.getAmount()).thenReturn(BigDecimal.valueOf(400));
+        Payment completed = mock(Payment.class);
+        when(completed.getStatus()).thenReturn(PaymentStatus.SUCCEEDED);
+        when(completed.getProviderPaymentId()).thenReturn("pay_xyz");
+        when(payments.findLockedByBookingId(21L))
+                .thenReturn(Optional.of(pending), Optional.of(completed));
+        when(razorpay.fetchPayment("pay_xyz")).thenReturn(capturedPaymentNode("order_abc", 40000));
+        PaymentServiceImpl service =
+                service(bookings, payments, mock(BookingService.class), razorpay);
+        String signature = hmac(KEY_SECRET, "order_abc|pay_xyz");
+
+        long bookingId =
+                service.verify(
+                        5L, new VerifyPaymentRequest(21L, "order_abc", "pay_xyz", signature));
+
+        assertEquals(21L, bookingId);
+        verify(booking, never()).transitionTo(BookingStatus.CONFIRMED);
+        verify(payments, never()).save(any());
+    }
+
+    private static Booking bookingFor(AppUser customer, BookingStatus status) {
+        Booking booking = mock(Booking.class);
+        when(booking.getCustomer()).thenReturn(customer);
+        when(booking.getId()).thenReturn(21L);
+        when(booking.getStatus()).thenReturn(status);
+        when(booking.getStartsAt()).thenReturn(java.time.LocalDateTime.of(2030, 1, 1, 10, 0));
+        when(booking.getEndsAt()).thenReturn(java.time.LocalDateTime.of(2030, 1, 1, 12, 0));
+        when(booking.getHourlyRate()).thenReturn(BigDecimal.valueOf(200));
+        return booking;
+    }
+
+    private static JsonNode orderNode(String id, long amountPaise) {
+        try {
+            return new ObjectMapper()
+                    .readTree(
+                            "{\"id\":\""
+                                    + id
+                                    + "\",\"amount\":"
+                                    + amountPaise
+                                    + ",\"currency\":\"INR\"}");
+        } catch (Exception exception) {
+            throw new IllegalStateException(exception);
+        }
+    }
+
+    @Test
     void verifyRejectsWhenTheProviderDoesNotConfirmACapture() {
         BookingRepository bookings = mock(BookingRepository.class);
         PaymentRepository payments = mock(PaymentRepository.class);
@@ -276,6 +354,7 @@ class PaymentServiceImplTest {
                 bookingService,
                 refundService,
                 razorpay,
+                mock(org.springframework.transaction.PlatformTransactionManager.class),
                 new ObjectMapper(),
                 KEY_ID,
                 KEY_SECRET,
