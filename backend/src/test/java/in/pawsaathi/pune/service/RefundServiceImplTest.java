@@ -94,12 +94,85 @@ class RefundServiceImplTest {
         Refund refund = spy(new Refund(payment, BigDecimal.valueOf(499), "late capture"));
         doReturn(5L).when(refund).getId();
         when(refunds.findLockedById(5L)).thenReturn(Optional.of(refund));
+        when(razorpay.listRefundsForPayment("pay_xyz")).thenReturn(node("{\"items\":[]}"));
         when(razorpay.submitRefund("pay_xyz", 49900L)).thenReturn(node("{\"id\":\"rfnd_1\",\"status\":\"processed\"}"));
 
         RefundResponse response = service().retry(5L, 1L);
 
         assertEquals("COMPLETED", response.status());
         assertEquals("rfnd_1", response.providerReference());
+    }
+
+    @Test
+    void retryAdoptsALiveRefundAfterATimedOutSubmissionInsteadOfSubmittingAgain() {
+        AppUser admin = mock(AppUser.class);
+        when(users.findById(1L)).thenReturn(Optional.of(admin));
+        Payment payment = mock(Payment.class);
+        when(payment.getId()).thenReturn(9L);
+        when(payment.getProviderPaymentId()).thenReturn("pay_xyz");
+        Booking booking = mock(Booking.class);
+        when(booking.getId()).thenReturn(21L);
+        when(payment.getBooking()).thenReturn(booking);
+        Refund refund = spy(new Refund(payment, BigDecimal.valueOf(499), "late capture"));
+        doReturn(5L).when(refund).getId();
+        refund.markReconciliationRequired(); // first submit timed out: no reference was stored
+        when(refunds.findLockedById(5L)).thenReturn(Optional.of(refund));
+        when(razorpay.listRefundsForPayment("pay_xyz"))
+                .thenReturn(node("{\"items\":[{\"id\":\"rfnd_9\",\"status\":\"processed\"}]}"));
+
+        RefundResponse response = service().retry(5L, 1L);
+
+        assertEquals("COMPLETED", response.status());
+        assertEquals("rfnd_9", response.providerReference());
+        verify(razorpay, never()).submitRefund(any(), anyLong());
+    }
+
+    @Test
+    void retryResubmitsAfterTheProviderReportedTheEarlierRefundFailed() {
+        AppUser admin = mock(AppUser.class);
+        when(users.findById(1L)).thenReturn(Optional.of(admin));
+        Payment payment = mock(Payment.class);
+        when(payment.getId()).thenReturn(9L);
+        when(payment.getProviderPaymentId()).thenReturn("pay_xyz");
+        Booking booking = mock(Booking.class);
+        when(booking.getId()).thenReturn(21L);
+        when(payment.getBooking()).thenReturn(booking);
+        Refund refund = spy(new Refund(payment, BigDecimal.valueOf(499), "late capture"));
+        doReturn(5L).when(refund).getId();
+        refund.attachProviderReference("rfnd_1");
+        refund.markFailed();
+        when(refunds.findLockedById(5L)).thenReturn(Optional.of(refund));
+        when(razorpay.listRefundsForPayment("pay_xyz"))
+                .thenReturn(node("{\"items\":[{\"id\":\"rfnd_1\",\"status\":\"failed\"}]}"));
+        when(razorpay.submitRefund("pay_xyz", 49900L))
+                .thenReturn(node("{\"id\":\"rfnd_2\",\"status\":\"processed\"}"));
+
+        RefundResponse response = service().retry(5L, 1L);
+
+        assertEquals("COMPLETED", response.status());
+        assertEquals("rfnd_2", response.providerReference());
+        verify(razorpay, never()).fetchRefundStatus(any());
+    }
+
+    @Test
+    void retryNeverSubmitsWhenTheProviderLookupIsUnknown() {
+        AppUser admin = mock(AppUser.class);
+        when(users.findById(1L)).thenReturn(Optional.of(admin));
+        Payment payment = mock(Payment.class);
+        when(payment.getId()).thenReturn(9L);
+        when(payment.getProviderPaymentId()).thenReturn("pay_xyz");
+        Booking booking = mock(Booking.class);
+        when(booking.getId()).thenReturn(21L);
+        when(payment.getBooking()).thenReturn(booking);
+        Refund refund = spy(new Refund(payment, BigDecimal.valueOf(499), "late capture"));
+        doReturn(5L).when(refund).getId();
+        when(refunds.findLockedById(5L)).thenReturn(Optional.of(refund));
+        when(razorpay.listRefundsForPayment("pay_xyz")).thenThrow(new RuntimeException("timeout"));
+
+        RefundResponse response = service().retry(5L, 1L);
+
+        assertEquals("RECONCILIATION_REQUIRED", response.status());
+        verify(razorpay, never()).submitRefund(any(), anyLong());
     }
 
     @Test
@@ -138,6 +211,7 @@ class RefundServiceImplTest {
         Refund refund = spy(new Refund(payment, BigDecimal.valueOf(499), "late capture"));
         doReturn(5L).when(refund).getId();
         when(refunds.findLockedById(5L)).thenReturn(Optional.of(refund));
+        when(razorpay.listRefundsForPayment("pay_xyz")).thenReturn(node("{\"items\":[]}"));
         when(razorpay.submitRefund("pay_xyz", 49900L)).thenThrow(new RuntimeException("timeout"));
 
         RefundResponse response = service().retry(5L, 1L);

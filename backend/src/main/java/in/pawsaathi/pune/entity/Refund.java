@@ -73,6 +73,11 @@ public class Refund {
         this.providerReference = providerReference;
     }
 
+    /** Drops a reference to a refund the provider reported as failed, before a fresh submission. */
+    public void clearProviderReference() {
+        this.providerReference = null;
+    }
+
     public void markPending() {
         this.status = RefundStatus.PENDING;
     }

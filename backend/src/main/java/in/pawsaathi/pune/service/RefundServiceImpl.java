@@ -80,15 +80,7 @@ public class RefundServiceImpl implements RefundService {
             throw new ConflictException("This refund has already been completed.");
         }
         try {
-            JsonNode outcome =
-                    refund.getProviderReference() != null
-                            // A previous attempt reached the provider: reconcile that attempt
-                            // instead of blindly submitting a second refund for the same payment.
-                            ? razorpay.fetchRefundStatus(refund.getProviderReference())
-                            : razorpay.submitRefund(
-                                    refund.getPayment().getProviderPaymentId(),
-                                    refund.getAmount().movePointRight(2).longValueExact());
-            applyOutcome(refund, outcome);
+            applyOutcome(refund, resolveProviderOutcome(refund));
         } catch (Exception exception) {
             // A timeout or unreadable response is an unknown outcome, never a success or a
             // permanent failure; it must be reconciled (by fetching status) before any retry.
@@ -101,6 +93,37 @@ public class RefundServiceImpl implements RefundService {
                         "PAYMENT",
                         refund.getPayment().getId()));
         return toResponse(refund);
+    }
+
+    /**
+     * Returns the provider's view of this refund case, submitting a new refund only when the
+     * provider provably holds no live one. Any exception propagates, so an unknown outcome (e.g.
+     * a timed-out lookup) can never fall through to a second submission.
+     */
+    private JsonNode resolveProviderOutcome(Refund refund) {
+        String paymentId = refund.getPayment().getProviderPaymentId();
+        if (refund.getProviderReference() != null && refund.getStatus() != RefundStatus.FAILED) {
+            // A previous attempt reached the provider and has not failed: reconcile that attempt.
+            return razorpay.fetchRefundStatus(refund.getProviderReference());
+        }
+        // No usable reference. A submission may have reached the provider even though we never
+        // received its response, so adopt any live refund for this payment before submitting.
+        JsonNode live = findLiveProviderRefund(paymentId);
+        if (live != null) {
+            return live;
+        }
+        refund.clearProviderReference();
+        return razorpay.submitRefund(
+                paymentId, refund.getAmount().movePointRight(2).longValueExact());
+    }
+
+    private JsonNode findLiveProviderRefund(String paymentId) {
+        for (JsonNode item : razorpay.listRefundsForPayment(paymentId).path("items")) {
+            if (!"failed".equals(item.path("status").asText(""))) {
+                return item;
+            }
+        }
+        return null;
     }
 
     private void applyOutcome(Refund refund, JsonNode outcome) {

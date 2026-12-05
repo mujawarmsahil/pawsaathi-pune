@@ -18,4 +18,10 @@ public interface RazorpayClient {
     JsonNode submitRefund(String paymentId, long amountPaise);
 
     JsonNode fetchRefundStatus(String refundId);
+
+    /**
+     * Lists every refund the provider holds for a payment. Used to find out whether a refund
+     * submission that timed out actually reached the provider before submitting another one.
+     */
+    JsonNode listRefundsForPayment(String paymentId);
 }

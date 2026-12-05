@@ -65,4 +65,13 @@ public class RazorpayHttpClient implements RazorpayClient {
                 .retrieve()
                 .body(JsonNode.class);
     }
+
+    @Override
+    public JsonNode listRefundsForPayment(String paymentId) {
+        return http.get()
+                .uri("/payments/{id}/refunds", paymentId)
+                .headers(headers -> headers.setBasicAuth(keyId, keySecret))
+                .retrieve()
+                .body(JsonNode.class);
+    }
 }
