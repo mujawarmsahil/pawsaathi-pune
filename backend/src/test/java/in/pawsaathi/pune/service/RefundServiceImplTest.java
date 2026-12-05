@@ -42,7 +42,13 @@ class RefundServiceImplTest {
     @Mock RazorpayClient razorpay;
 
     private RefundServiceImpl service() {
-        return new RefundServiceImpl(refunds, users, auditLogs, razorpay);
+        return new RefundServiceImpl(
+                refunds,
+                users,
+                auditLogs,
+                razorpay,
+                org.mockito.Mockito.mock(
+                        org.springframework.transaction.PlatformTransactionManager.class));
     }
 
     @Test
@@ -70,8 +76,6 @@ class RefundServiceImplTest {
 
     @Test
     void retryRejectsAnAlreadyCompletedRefund() {
-        AppUser admin = mock(AppUser.class);
-        when(users.findById(1L)).thenReturn(Optional.of(admin));
         Refund refund = mock(Refund.class);
         when(refund.getStatus()).thenReturn(RefundStatus.COMPLETED);
         when(refunds.findLockedById(5L)).thenReturn(Optional.of(refund));
@@ -217,6 +221,43 @@ class RefundServiceImplTest {
         RefundResponse response = service().retry(5L, 1L);
 
         assertEquals("RECONCILIATION_REQUIRED", response.status());
+    }
+
+    @Test
+    void retryIsRejectedWhileAnotherAttemptIsInFlight() {
+        Payment payment = mock(Payment.class);
+        Refund refund = new Refund(payment, BigDecimal.valueOf(499), "late capture");
+        refund.startAttempt(java.time.Instant.now());
+        when(refunds.findLockedById(5L)).thenReturn(Optional.of(refund));
+
+        assertThrows(ConflictException.class, () -> service().retry(5L, 1L));
+
+        verify(razorpay, never()).listRefundsForPayment(any());
+        verify(razorpay, never()).submitRefund(any(), anyLong());
+    }
+
+    @Test
+    void retryProceedsWhenTheEarlierClaimIsStale() {
+        AppUser admin = mock(AppUser.class);
+        when(users.findById(1L)).thenReturn(Optional.of(admin));
+        Payment payment = mock(Payment.class);
+        when(payment.getId()).thenReturn(9L);
+        when(payment.getProviderPaymentId()).thenReturn("pay_xyz");
+        Booking booking = mock(Booking.class);
+        when(booking.getId()).thenReturn(21L);
+        when(payment.getBooking()).thenReturn(booking);
+        Refund refund = spy(new Refund(payment, BigDecimal.valueOf(499), "late capture"));
+        doReturn(5L).when(refund).getId();
+        refund.startAttempt(
+                java.time.Instant.now().minus(RefundServiceImpl.ATTEMPT_CLAIM_WINDOW).minusSeconds(1));
+        when(refunds.findLockedById(5L)).thenReturn(Optional.of(refund));
+        when(razorpay.listRefundsForPayment("pay_xyz")).thenReturn(node("{\"items\":[]}"));
+        when(razorpay.submitRefund("pay_xyz", 49900L))
+                .thenReturn(node("{\"id\":\"rfnd_3\",\"status\":\"processed\"}"));
+
+        RefundResponse response = service().retry(5L, 1L);
+
+        assertEquals("COMPLETED", response.status());
     }
 
     @Test
