@@ -13,4 +13,15 @@ public interface RazorpayClient {
     JsonNode createOrder(long amountPaise, String currency, String receipt, Map<String, String> notes);
 
     JsonNode fetchPayment(String paymentId);
+
+    /** Submits a refund for a captured payment. Full refund only (minimal launch scope). */
+    JsonNode submitRefund(String paymentId, long amountPaise);
+
+    JsonNode fetchRefundStatus(String refundId);
+
+    /**
+     * Lists every refund the provider holds for a payment. Used to find out whether a refund
+     * submission that timed out actually reached the provider before submitting another one.
+     */
+    JsonNode listRefundsForPayment(String paymentId);
 }

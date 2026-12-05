@@ -46,4 +46,32 @@ public class RazorpayHttpClient implements RazorpayClient {
                 .retrieve()
                 .body(JsonNode.class);
     }
+
+    @Override
+    public JsonNode submitRefund(String paymentId, long amountPaise) {
+        return http.post()
+                .uri("/payments/{id}/refund", paymentId)
+                .headers(headers -> headers.setBasicAuth(keyId, keySecret))
+                .body(Map.of("amount", amountPaise))
+                .retrieve()
+                .body(JsonNode.class);
+    }
+
+    @Override
+    public JsonNode fetchRefundStatus(String refundId) {
+        return http.get()
+                .uri("/refunds/{id}", refundId)
+                .headers(headers -> headers.setBasicAuth(keyId, keySecret))
+                .retrieve()
+                .body(JsonNode.class);
+    }
+
+    @Override
+    public JsonNode listRefundsForPayment(String paymentId) {
+        return http.get()
+                .uri("/payments/{id}/refunds", paymentId)
+                .headers(headers -> headers.setBasicAuth(keyId, keySecret))
+                .retrieve()
+                .body(JsonNode.class);
+    }
 }
