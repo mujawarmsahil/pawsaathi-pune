@@ -27,7 +27,6 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.web.client.RestClient;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -50,8 +49,8 @@ public class PaymentServiceImpl implements PaymentService {
     private final NotificationRepository notifications;
     private final AuditLogRepository auditLogs;
     private final BookingService bookingService;
+    private final RazorpayClient razorpay;
     private final ObjectMapper mapper;
-    private final RestClient http;
     private final String keyId;
     private final String keySecret;
     private final String webhookSecret;
@@ -65,6 +64,7 @@ public class PaymentServiceImpl implements PaymentService {
             NotificationRepository notifications,
             AuditLogRepository auditLogs,
             BookingService bookingService,
+            RazorpayClient razorpay,
             ObjectMapper mapper,
             @Value("${app.razorpay.key-id:}") String keyId,
             @Value("${app.razorpay.key-secret:}") String keySecret,
@@ -77,11 +77,11 @@ public class PaymentServiceImpl implements PaymentService {
         this.notifications = notifications;
         this.auditLogs = auditLogs;
         this.bookingService = bookingService;
+        this.razorpay = razorpay;
         this.mapper = mapper;
         this.keyId = keyId;
         this.keySecret = keySecret;
         this.webhookSecret = webhookSecret;
-        this.http = RestClient.builder().baseUrl("https://api.razorpay.com/v1").build();
     }
 
     @Override
@@ -112,21 +112,11 @@ public class PaymentServiceImpl implements PaymentService {
         JsonNode order;
         try {
             order =
-                    http.post()
-                            .uri("/orders")
-                            .headers(headers -> headers.setBasicAuth(keyId, keySecret))
-                            .body(
-                                    Map.of(
-                                            "amount",
-                                            amountPaise,
-                                            "currency",
-                                            "INR",
-                                            "receipt",
-                                            "pawsaathi-booking-" + bookingId,
-                                            "notes",
-                                            Map.of("booking_id", Long.toString(bookingId))))
-                            .retrieve()
-                            .body(JsonNode.class);
+                    razorpay.createOrder(
+                            amountPaise,
+                            "INR",
+                            "pawsaathi-booking-" + bookingId,
+                            Map.of("booking_id", Long.toString(bookingId)));
         } catch (Exception exception) {
             throw new PaymentException(
                     "Payment provider could not create an order. Please try again.", exception);
@@ -189,10 +179,15 @@ public class PaymentServiceImpl implements PaymentService {
         if (booking.getStatus() != BookingStatus.PENDING_PAYMENT) {
             throw new ConflictException("This booking is no longer awaiting payment.");
         }
+        // The checkout signature only proves the browser's claim is authentic, not that the
+        // provider actually captured the funds (Razorpay's own guidance distinguishes the two).
+        // Fetch the authoritative payment status before treating anything as captured.
+        JsonNode providerPayment = fetchPayment(request.razorpayPaymentId());
+        requireMatchingCapturedPayment(providerPayment, payment, request.razorpayOrderId());
         if (booking.isPastPaymentDeadline(Instant.now())) {
-            // The checkout signature is genuine, so the provider likely captured funds, but the
-            // deadline already passed: the booking stays expired and this is recorded for manual
-            // reconciliation rather than silently confirming a slot that may have been rebooked.
+            // The provider confirms a real capture, but the deadline already passed: the booking
+            // stays expired and this is recorded for manual reconciliation rather than silently
+            // confirming a slot that may have been rebooked.
             recordCapturedAfterExpiry(booking, payment, request.razorpayPaymentId());
             return booking.getId();
         }
@@ -228,21 +223,23 @@ public class PaymentServiceImpl implements PaymentService {
         if (orderId.isBlank() || paymentId.isBlank() || paidPaise < 0) {
             throw new PaymentException("Captured payment details are incomplete.");
         }
-        Payment payment =
-                payments.findByProviderOrderId(orderId)
-                        .map(
-                                found ->
-                                        payments.findLockedByBookingId(found.getBooking().getId())
-                                                .orElse(found))
+        // An unlocked lookup only to discover which booking this order belongs to; the actual
+        // locks are then taken booking-first, payment-second, matching verify()'s lock order so
+        // the two paths can never deadlock against each other on the same booking.
+        Long bookingId =
+                payments.findByProviderOrderId(orderId).map(found -> found.getBooking().getId())
                         .orElse(null);
-        if (payment == null) return true;
+        if (bookingId == null) return true;
+        Booking booking =
+                bookings.findLockedById(bookingId)
+                        .orElseThrow(() -> new NotFoundException("Booking not found."));
+        Payment payment =
+                payments.findLockedByBookingId(bookingId)
+                        .orElseThrow(() -> new NotFoundException("Payment order not found."));
         long expectedPaise = payment.getAmount().movePointRight(2).longValueExact();
         if (paidPaise != expectedPaise) {
             throw new PaymentException("Captured payment amount does not match the booking.");
         }
-        Booking booking =
-                bookings.findLockedById(payment.getBooking().getId())
-                        .orElseThrow(() -> new NotFoundException("Booking not found."));
         if (payment.getStatus() == PaymentStatus.SUCCEEDED
                 || payment.getStatus() == PaymentStatus.CAPTURED_AFTER_EXPIRY) {
             if (!paymentId.equals(payment.getProviderPaymentId())) {
@@ -315,6 +312,49 @@ public class PaymentServiceImpl implements PaymentService {
                                 + " was received after its payment window expired. Support will"
                                 + " follow up about next steps.",
                         "PAYMENT"));
+    }
+
+    /**
+     * Fetches the authoritative current state of a payment from Razorpay. A Checkout-signed
+     * callback only proves the browser's claim is authentic, not that the payment is actually
+     * captured; this fetch is the server-to-server confirmation that matters for NFR3.2. A
+     * network failure or timeout is an unknown outcome, surfaced as retryable (503), never
+     * treated as a successful capture.
+     */
+    private JsonNode fetchPayment(String paymentId) {
+        JsonNode result;
+        try {
+            result = razorpay.fetchPayment(paymentId);
+        } catch (Exception exception) {
+            throw new PaymentException(
+                    "Could not confirm payment status with the provider. Please try again.",
+                    exception,
+                    HttpStatus.SERVICE_UNAVAILABLE);
+        }
+        if (result == null) {
+            throw new PaymentException(
+                    "Could not confirm payment status with the provider. Please try again.",
+                    HttpStatus.SERVICE_UNAVAILABLE);
+        }
+        return result;
+    }
+
+    private void requireMatchingCapturedPayment(
+            JsonNode providerPayment, Payment payment, String expectedOrderId) {
+        boolean captured =
+                providerPayment.path("captured").asBoolean(false)
+                        || "captured".equals(providerPayment.path("status").asText(""));
+        long expectedPaise = payment.getAmount().movePointRight(2).longValueExact();
+        boolean matches =
+                captured
+                        && expectedOrderId.equals(providerPayment.path("order_id").asText(""))
+                        && providerPayment.path("amount").asLong(-1) == expectedPaise
+                        && "INR".equals(providerPayment.path("currency").asText(""));
+        if (!matches) {
+            throw new PaymentException(
+                    "Payment provider did not confirm a matching captured payment.",
+                    HttpStatus.UNPROCESSABLE_ENTITY);
+        }
     }
 
     private void requireConfiguration(String... values) {

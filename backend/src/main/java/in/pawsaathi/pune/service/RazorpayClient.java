@@ -1,0 +1,16 @@
+package in.pawsaathi.pune.service;
+
+import com.fasterxml.jackson.databind.JsonNode;
+
+import java.util.Map;
+
+/**
+ * Provider adapter boundary for Razorpay (contract C5). Keeping this as its own interface, rather
+ * than inline HTTP calls in PaymentServiceImpl, lets payment-confirmation logic be tested without
+ * a network dependency and gives later work (refund submission/status) one place to extend.
+ */
+public interface RazorpayClient {
+    JsonNode createOrder(long amountPaise, String currency, String receipt, Map<String, String> notes);
+
+    JsonNode fetchPayment(String paymentId);
+}

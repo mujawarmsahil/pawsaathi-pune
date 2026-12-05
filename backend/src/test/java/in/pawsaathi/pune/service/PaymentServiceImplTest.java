@@ -16,6 +16,7 @@ import in.pawsaathi.pune.entity.Notification;
 import in.pawsaathi.pune.entity.Payment;
 import in.pawsaathi.pune.entity.PaymentStatus;
 import in.pawsaathi.pune.exception.ConflictException;
+import in.pawsaathi.pune.exception.PaymentException;
 import in.pawsaathi.pune.model.VerifyPaymentRequest;
 import in.pawsaathi.pune.repository.AuditLogRepository;
 import in.pawsaathi.pune.repository.BookingRepository;
@@ -25,6 +26,7 @@ import in.pawsaathi.pune.repository.PaymentRepository;
 import in.pawsaathi.pune.repository.PaymentWebhookEventRepository;
 import in.pawsaathi.pune.repository.UserRepository;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import org.junit.jupiter.api.Test;
@@ -60,7 +62,12 @@ class PaymentServiceImplTest {
         when(booking.getStatus()).thenReturn(BookingStatus.PENDING_PAYMENT);
         when(booking.isPastPaymentDeadline(any())).thenReturn(true);
         when(bookings.findLockedById(21L)).thenReturn(Optional.of(booking));
-        PaymentServiceImpl service = service(bookings, mock(PaymentRepository.class), bookingService);
+        PaymentServiceImpl service =
+                service(
+                        bookings,
+                        mock(PaymentRepository.class),
+                        bookingService,
+                        mock(RazorpayClient.class));
 
         assertThrows(ConflictException.class, () -> service.createOrder(5L, 21L));
 
@@ -74,6 +81,7 @@ class PaymentServiceImplTest {
         BookingService bookingService = mock(BookingService.class);
         AuditLogRepository auditLogs = mock(AuditLogRepository.class);
         NotificationRepository notifications = mock(NotificationRepository.class);
+        RazorpayClient razorpay = mock(RazorpayClient.class);
         Booking booking = mock(Booking.class);
         AppUser customer = mock(AppUser.class);
         when(customer.getId()).thenReturn(5L);
@@ -86,9 +94,12 @@ class PaymentServiceImplTest {
         Payment payment = mock(Payment.class);
         when(payment.getStatus()).thenReturn(PaymentStatus.PENDING);
         when(payment.getProviderOrderId()).thenReturn("order_abc");
+        when(payment.getAmount()).thenReturn(BigDecimal.valueOf(499));
         when(payments.findLockedByBookingId(21L)).thenReturn(Optional.of(payment));
+        when(razorpay.fetchPayment("pay_xyz"))
+                .thenReturn(capturedPaymentNode("order_abc", 49900));
         PaymentServiceImpl service =
-                service(bookings, payments, bookingService, auditLogs, notifications);
+                service(bookings, payments, bookingService, razorpay, auditLogs, notifications);
         String signature = hmac(KEY_SECRET, "order_abc|pay_xyz");
 
         long bookingId =
@@ -102,6 +113,42 @@ class PaymentServiceImplTest {
         verify(booking, never()).transitionTo(BookingStatus.CONFIRMED);
         verify(auditLogs).save(any(AuditLog.class));
         verify(notifications).save(any(Notification.class));
+    }
+
+    @Test
+    void verifyRejectsWhenTheProviderDoesNotConfirmACapture() {
+        BookingRepository bookings = mock(BookingRepository.class);
+        PaymentRepository payments = mock(PaymentRepository.class);
+        RazorpayClient razorpay = mock(RazorpayClient.class);
+        Booking booking = mock(Booking.class);
+        AppUser customer = mock(AppUser.class);
+        when(customer.getId()).thenReturn(5L);
+        when(booking.getCustomer()).thenReturn(customer);
+        when(booking.getId()).thenReturn(21L);
+        when(booking.getStatus()).thenReturn(BookingStatus.PENDING_PAYMENT);
+        when(booking.isPastPaymentDeadline(any())).thenReturn(false);
+        when(bookings.findLockedById(21L)).thenReturn(Optional.of(booking));
+        Payment payment = mock(Payment.class);
+        when(payment.getStatus()).thenReturn(PaymentStatus.PENDING);
+        when(payment.getProviderOrderId()).thenReturn("order_abc");
+        when(payment.getAmount()).thenReturn(BigDecimal.valueOf(499));
+        when(payments.findLockedByBookingId(21L)).thenReturn(Optional.of(payment));
+        // The provider says this payment was only authorized, never captured.
+        when(razorpay.fetchPayment("pay_xyz"))
+                .thenReturn(node("{\"captured\":false,\"status\":\"authorized\","
+                        + "\"order_id\":\"order_abc\",\"amount\":49900,\"currency\":\"INR\"}"));
+        PaymentServiceImpl service = service(bookings, payments, mock(BookingService.class), razorpay);
+        String signature = hmac(KEY_SECRET, "order_abc|pay_xyz");
+
+        assertThrows(
+                PaymentException.class,
+                () ->
+                        service.verify(
+                                5L,
+                                new VerifyPaymentRequest(21L, "order_abc", "pay_xyz", signature)));
+
+        verify(booking, never()).transitionTo(BookingStatus.CONFIRMED);
+        verify(payment, never()).markSucceeded(any());
     }
 
     @Test
@@ -124,7 +171,14 @@ class PaymentServiceImplTest {
         when(payments.findByProviderOrderId("order_abc")).thenReturn(Optional.of(payment));
         when(payments.findLockedByBookingId(21L)).thenReturn(Optional.of(payment));
         PaymentServiceImpl service =
-                service(bookings, payments, webhookEvents, bookingService);
+                service(
+                        bookings,
+                        payments,
+                        webhookEvents,
+                        bookingService,
+                        mock(RazorpayClient.class),
+                        mock(AuditLogRepository.class),
+                        mock(NotificationRepository.class));
         String body =
                 "{\"event\":\"payment.captured\",\"payload\":{\"payment\":{\"entity\":{"
                         + "\"order_id\":\"order_abc\",\"id\":\"pay_xyz\",\"amount\":49900}}}}";
@@ -141,12 +195,16 @@ class PaymentServiceImplTest {
     }
 
     private PaymentServiceImpl service(
-            BookingRepository bookings, PaymentRepository payments, BookingService bookingService) {
+            BookingRepository bookings,
+            PaymentRepository payments,
+            BookingService bookingService,
+            RazorpayClient razorpay) {
         return service(
                 bookings,
                 payments,
                 mock(PaymentWebhookEventRepository.class),
                 bookingService,
+                razorpay,
                 mock(AuditLogRepository.class),
                 mock(NotificationRepository.class));
     }
@@ -155,6 +213,7 @@ class PaymentServiceImplTest {
             BookingRepository bookings,
             PaymentRepository payments,
             BookingService bookingService,
+            RazorpayClient razorpay,
             AuditLogRepository auditLogs,
             NotificationRepository notifications) {
         return service(
@@ -162,6 +221,7 @@ class PaymentServiceImplTest {
                 payments,
                 mock(PaymentWebhookEventRepository.class),
                 bookingService,
+                razorpay,
                 auditLogs,
                 notifications);
     }
@@ -170,21 +230,8 @@ class PaymentServiceImplTest {
             BookingRepository bookings,
             PaymentRepository payments,
             PaymentWebhookEventRepository webhookEvents,
-            BookingService bookingService) {
-        return service(
-                bookings,
-                payments,
-                webhookEvents,
-                bookingService,
-                mock(AuditLogRepository.class),
-                mock(NotificationRepository.class));
-    }
-
-    private PaymentServiceImpl service(
-            BookingRepository bookings,
-            PaymentRepository payments,
-            PaymentWebhookEventRepository webhookEvents,
             BookingService bookingService,
+            RazorpayClient razorpay,
             AuditLogRepository auditLogs,
             NotificationRepository notifications) {
         return new PaymentServiceImpl(
@@ -196,6 +243,7 @@ class PaymentServiceImplTest {
                 notifications,
                 auditLogs,
                 bookingService,
+                razorpay,
                 new ObjectMapper(),
                 KEY_ID,
                 KEY_SECRET,
@@ -207,6 +255,23 @@ class PaymentServiceImplTest {
             Mac mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
             return HexFormat.of().formatHex(mac.doFinal(value.getBytes(StandardCharsets.UTF_8)));
+        } catch (Exception exception) {
+            throw new IllegalStateException(exception);
+        }
+    }
+
+    private static JsonNode capturedPaymentNode(String orderId, long amountPaise) {
+        return node(
+                "{\"captured\":true,\"status\":\"captured\",\"order_id\":\""
+                        + orderId
+                        + "\",\"amount\":"
+                        + amountPaise
+                        + ",\"currency\":\"INR\"}");
+    }
+
+    private static JsonNode node(String json) {
+        try {
+            return new ObjectMapper().readTree(json);
         } catch (Exception exception) {
             throw new IllegalStateException(exception);
         }
